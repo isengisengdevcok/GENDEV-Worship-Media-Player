@@ -11,7 +11,7 @@ const blobCache = new Map<string, string>();
  */
 export function generateWorshipWavUrl(
   preset: 'pad-c' | 'piano-g' | 'strings-f',
-  durationSec = 18
+  durationSec = 6
 ): string {
   const cacheKey = `wav_${preset}_${durationSec}`;
   const existing = blobCache.get(cacheKey);
@@ -212,6 +212,21 @@ export const SAMPLE_WORSHIP_CUES: SubtitleCue[] = [
   { startSec: 4.8, endSec: 9.5, text: 'Mazmur 100:4 — Masuklah melalui pintu gerbang-Nya dengan nyanyian syukur' },
 ];
 
+export function resolveMediaPlayableUrl(item: MediaItem | null | undefined): string | undefined {
+  if (!item) return undefined;
+  if (item.url && !item.url.startsWith('builtin://')) {
+    return item.url;
+  }
+  if (
+    item.builtinPreset === 'pad-c' ||
+    item.builtinPreset === 'piano-g' ||
+    item.builtinPreset === 'strings-f'
+  ) {
+    return generateWorshipWavUrl(item.builtinPreset, 6);
+  }
+  return item.url;
+}
+
 export function createBuiltinLibraryItems(): MediaItem[] {
   const now = Date.now();
   return [
@@ -258,14 +273,14 @@ export function createBuiltinLibraryItems(): MediaItem[] {
       name: 'Grace Ambient Pad — C Major (Pre-Service)',
       kind: 'audio',
       format: 'WAV',
-      sizeBytes: 793_844,
-      durationSec: 18,
+      sizeBytes: 264_644,
+      durationSec: 6,
       folderId: 'folder-builtin',
       folderName: 'GENDEV Built-In Sanctuary Pack',
       relativePath: 'Built-In/Audio/Grace Ambient Pad C.wav',
       absolutePath: 'GENDEV://MediaLibrary/Audio/Grace_Ambient_Pad_C.wav',
       sourceType: 'builtin',
-      url: generateWorshipWavUrl('pad-c', 18),
+      url: 'builtin://pad-c',
       builtinPreset: 'pad-c',
       addedAt: now - 3000,
     },
@@ -274,14 +289,14 @@ export function createBuiltinLibraryItems(): MediaItem[] {
       name: 'Sanctuary Prayer Piano — G Major',
       kind: 'audio',
       format: 'WAV',
-      sizeBytes: 793_844,
-      durationSec: 18,
+      sizeBytes: 264_644,
+      durationSec: 6,
       folderId: 'folder-builtin',
       folderName: 'GENDEV Built-In Sanctuary Pack',
       relativePath: 'Built-In/Audio/Sanctuary Prayer Piano G.wav',
       absolutePath: 'GENDEV://MediaLibrary/Audio/Sanctuary_Prayer_Piano_G.wav',
       sourceType: 'builtin',
-      url: generateWorshipWavUrl('piano-g', 18),
+      url: 'builtin://piano-g',
       builtinPreset: 'piano-g',
       addedAt: now - 2000,
     },
@@ -290,14 +305,14 @@ export function createBuiltinLibraryItems(): MediaItem[] {
       name: 'Benediction Warm Strings — F Major',
       kind: 'audio',
       format: 'WAV',
-      sizeBytes: 793_844,
-      durationSec: 18,
+      sizeBytes: 264_644,
+      durationSec: 6,
       folderId: 'folder-builtin',
       folderName: 'GENDEV Built-In Sanctuary Pack',
       relativePath: 'Built-In/Audio/Benediction Warm Strings F.wav',
       absolutePath: 'GENDEV://MediaLibrary/Audio/Benediction_Warm_Strings_F.wav',
       sourceType: 'builtin',
-      url: generateWorshipWavUrl('strings-f', 18),
+      url: 'builtin://strings-f',
       builtinPreset: 'strings-f',
       addedAt: now - 1000,
     },

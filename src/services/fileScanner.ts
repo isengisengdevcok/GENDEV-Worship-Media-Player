@@ -8,6 +8,25 @@ import {
   toTauriAssetUrl,
 } from './tauriBridge';
 
+const BROWSER_PROBE_EXTS = new Set([
+  'mp4',
+  'webm',
+  'mov',
+  'm4v',
+  'mp3',
+  'wav',
+  'aac',
+  'ogg',
+  'm4a',
+  'flac',
+]);
+
+export function canBrowserProbeMetadata(formatOrName: string): boolean {
+  const clean = formatOrName.trim().toLowerCase();
+  const ext = clean.includes('.') ? clean.split('.').pop() || '' : clean;
+  return BROWSER_PROBE_EXTS.has(ext);
+}
+
 /**
  * Extracts real duration, resolution, and a lightweight video thumbnail
  * without copying the source file or overloading low-RAM hardware.
@@ -19,19 +38,42 @@ export async function probeMediaMetadata(
 ): Promise<{ durationSec: number; resolution?: string; thumbnailUrl?: string }> {
   return new Promise((resolve) => {
     let settled = false;
+    let videoEl: HTMLVideoElement | null = null;
+    let audioEl: HTMLAudioElement | null = null;
+
+    const cleanup = () => {
+      if (videoEl) {
+        videoEl.onloadedmetadata = null;
+        videoEl.onseeked = null;
+        videoEl.onerror = null;
+        videoEl.removeAttribute('src');
+        videoEl.load();
+        videoEl = null;
+      }
+      if (audioEl) {
+        audioEl.onloadedmetadata = null;
+        audioEl.onerror = null;
+        audioEl.removeAttribute('src');
+        audioEl.load();
+        audioEl = null;
+      }
+    };
+
     const finish = (res: { durationSec: number; resolution?: string; thumbnailUrl?: string }) => {
       if (!settled) {
         settled = true;
+        cleanup();
         resolve(res);
       }
     };
 
     const timeout = window.setTimeout(() => {
       finish({ durationSec: 0 });
-    }, 4500);
+    }, 1800);
 
     if (kind === 'video') {
       const video = document.createElement('video');
+      videoEl = video;
       video.preload = 'metadata';
       video.muted = true;
       video.playsInline = true;
@@ -87,6 +129,7 @@ export async function probeMediaMetadata(
       video.src = url;
     } else {
       const audio = document.createElement('audio');
+      audioEl = audio;
       audio.preload = 'metadata';
       audio.onloadedmetadata = () => {
         clearTimeout(timeout);
@@ -157,7 +200,8 @@ export async function buildMediaItemFromTauriDiskFile(
   diskFile: TauriScannedDiskFile,
   folderId: string,
   folderName: string,
-  existingItem?: MediaItem
+  existingItem?: MediaItem,
+  deferProbe = false
 ): Promise<MediaItem> {
   const url = toTauriAssetUrl(diskFile.absolutePath);
   const meta =
@@ -167,7 +211,13 @@ export async function buildMediaItemFromTauriDiskFile(
           resolution: existingItem.resolution,
           thumbnailUrl: existingItem.thumbnailUrl,
         }
-      : await probeMediaMetadata(null, diskFile.kind, url);
+      : deferProbe || !canBrowserProbeMetadata(diskFile.format)
+        ? {
+            durationSec: existingItem?.durationSec || 0,
+            resolution: existingItem?.resolution,
+            thumbnailUrl: existingItem?.thumbnailUrl,
+          }
+        : await probeMediaMetadata(null, diskFile.kind, url);
 
   return {
     id: makeTauriMediaId(diskFile.absolutePath),
@@ -189,6 +239,55 @@ export async function buildMediaItemFromTauriDiskFile(
     missing: false,
     addedAt: existingItem?.addedAt || Date.now(),
   };
+}
+
+export async function probeMediaItemsInBackground(
+  items: MediaItem[],
+  onBatch: (
+    updates: Map<string, { durationSec: number; resolution?: string; thumbnailUrl?: string }>
+  ) => void,
+  concurrency = 2
+): Promise<void> {
+  const candidates = items.filter(
+    (it) =>
+      !it.missing &&
+      it.url &&
+      it.durationSec <= 0 &&
+      canBrowserProbeMetadata(it.format)
+  );
+  if (candidates.length === 0) return;
+
+  let cursor = 0;
+  const pendingUpdates = new Map<
+    string,
+    { durationSec: number; resolution?: string; thumbnailUrl?: string }
+  >();
+
+  const flush = () => {
+    if (pendingUpdates.size === 0) return;
+    const copy = new Map(pendingUpdates);
+    pendingUpdates.clear();
+    onBatch(copy);
+  };
+
+  const worker = async () => {
+    while (cursor < candidates.length) {
+      const idx = cursor++;
+      const item = candidates[idx];
+      if (!item?.url) continue;
+      const meta = await probeMediaMetadata(null, item.kind, item.url);
+      if (meta.durationSec > 0 || meta.thumbnailUrl) {
+        pendingUpdates.set(item.id, meta);
+        if (pendingUpdates.size >= 4) flush();
+      }
+      await new Promise((r) => window.setTimeout(r, 25));
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker())
+  );
+  flush();
 }
 
 /**

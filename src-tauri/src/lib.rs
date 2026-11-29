@@ -310,92 +310,123 @@ async fn pick_single_media_file(app: AppHandle) -> Result<Option<String>, String
     .map_err(|e| e.to_string())
 }
 
+fn is_ignored_dir(entry: &walkdir::DirEntry) -> bool {
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    matches!(
+        name.as_ref(),
+        "$RECYCLE.BIN" | "System Volume Information" | "node_modules" | ".git"
+    )
+}
+
 #[tauri::command]
-fn scan_folder_recursive(
+async fn scan_folder_recursive(
     folder_path: String,
     recursive: bool,
 ) -> Result<Vec<ScannedDiskFile>, String> {
-    let root = PathBuf::from(&folder_path);
-    if !root.exists() {
-        return Err(format!("Folder not found: {}", folder_path));
-    }
-    let mut walker = WalkDir::new(&root);
-    if !recursive {
-        walker = walker.max_depth(1);
-    }
-
-    let mut out = Vec::new();
-    for entry in walker.into_iter().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_file() {
-            continue;
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = PathBuf::from(&folder_path);
+        if !root.exists() {
+            return Err(format!("Folder not found: {}", folder_path));
         }
-        let path = entry.path();
-        if let Some((kind, format)) = classify_extension(path) {
-            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Media")
-                .to_string();
-            let relative_path = path
-                .strip_prefix(&root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .to_string();
-            out.push(ScannedDiskFile {
-                name,
-                kind: kind.to_string(),
-                format,
-                size_bytes,
-                absolute_path: path.to_string_lossy().to_string(),
-                relative_path,
-            });
+        let mut walker = WalkDir::new(&root);
+        if !recursive {
+            walker = walker.max_depth(1);
         }
-    }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    Ok(out)
-}
 
-#[tauri::command]
-fn verify_files_exist(paths: Vec<String>) -> Vec<bool> {
-    paths.into_iter().map(|p| Path::new(&p).exists()).collect()
-}
-
-#[tauri::command]
-fn read_text_file(file_path: String) -> Result<String, String> {
-    fs::read_to_string(&file_path).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn inspect_disk_files(paths: Vec<String>) -> Vec<ScannedDiskFile> {
-    let mut out = Vec::new();
-    for raw in paths {
-        let p = PathBuf::from(&raw);
-        if p.is_file() {
-            if let Some((kind, format)) = classify_extension(&p) {
-                let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let name = p
+        let mut out = Vec::new();
+        for entry in walker
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !is_ignored_dir(e))
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if let Some((kind, format)) = classify_extension(path) {
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let name = path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("Media")
                     .to_string();
-                let file_name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&name)
+                let relative_path = path
+                    .strip_prefix(&root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
                     .to_string();
                 out.push(ScannedDiskFile {
                     name,
                     kind: kind.to_string(),
                     format,
                     size_bytes,
-                    absolute_path: p.to_string_lossy().to_string(),
-                    relative_path: file_name,
+                    absolute_path: path.to_string_lossy().to_string(),
+                    relative_path,
                 });
             }
         }
-    }
-    out
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn verify_files_exist(paths: Vec<String>) -> Result<Vec<bool>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths.into_iter().map(|p| Path::new(&p).exists()).collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn read_text_file(file_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fs::read_to_string(&file_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn inspect_disk_files(paths: Vec<String>) -> Result<Vec<ScannedDiskFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for raw in paths {
+            let p = PathBuf::from(&raw);
+            if p.is_file() {
+                if let Some((kind, format)) = classify_extension(&p) {
+                    let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    let name = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Media")
+                        .to_string();
+                    let file_name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&name)
+                        .to_string();
+                    out.push(ScannedDiskFile {
+                        name,
+                        kind: kind.to_string(),
+                        format,
+                        size_bytes,
+                        absolute_path: p.to_string_lossy().to_string(),
+                        relative_path: file_name,
+                    });
+                }
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -522,7 +553,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            ensure_portable_dirs(app.handle());
+            let dir_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                ensure_portable_dirs(&dir_handle);
+            });
             if let Some(main_win) = app.get_webview_window("main") {
                 adapt_main_window_to_monitor(&main_win);
                 let app_handle = app.handle().clone();

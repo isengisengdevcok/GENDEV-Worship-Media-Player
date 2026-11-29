@@ -18,6 +18,8 @@ class GendevAudioEngine {
   private activeFadeTimer: number | null = null;
   private bgmFadeTimer: number | null = null;
   private meterBuffer = new Uint8Array(64);
+  private desiredMasterVolume = 0.9;
+  private desiredMuted = false;
 
   public ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -33,7 +35,9 @@ class GendevAudioEngine {
       this.limiter.release.value = 0.15;
 
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = 1;
+      this.masterGain.gain.value = this.desiredMuted
+        ? 0
+        : Math.max(0, Math.min(1, this.desiredMasterVolume));
 
       this.masterGain.connect(this.limiter);
       this.limiter.connect(this.ctx.destination);
@@ -82,10 +86,11 @@ class GendevAudioEngine {
   }
 
   public setMasterGain(volume01: number, muted: boolean): void {
-    const ctx = this.ensureContext();
-    if (!this.masterGain) return;
-    const target = muted ? 0 : Math.max(0, Math.min(1, volume01));
-    const now = ctx.currentTime;
+    this.desiredMasterVolume = Math.max(0, Math.min(1, volume01));
+    this.desiredMuted = muted;
+    if (!this.ctx || !this.masterGain) return;
+    const target = muted ? 0 : this.desiredMasterVolume;
+    const now = this.ctx.currentTime;
     this.masterGain.gain.cancelScheduledValues(now);
     this.masterGain.gain.setTargetAtTime(target, now, 0.02);
   }

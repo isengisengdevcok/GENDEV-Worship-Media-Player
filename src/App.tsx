@@ -11,6 +11,7 @@ import {
   buildMediaItemFromFile,
   buildMediaItemFromTauriDiskFile,
   makeTauriMediaId,
+  probeMediaItemsInBackground,
   resolveSavedHandleItems,
   scanDirectoryHandle,
 } from './services/fileScanner';
@@ -47,10 +48,8 @@ import {
 } from './types/media';
 import { detectMediaKind, formatDigitalClock, getExtension } from './utils/formatters';
 import {
-  BUILTIN_SANCTUARY_IMG,
-  BUILTIN_SUNRISE_IMG,
   createBuiltinLibraryItems,
-  generateWorshipWebmUrl,
+  resolveMediaPlayableUrl,
 } from './utils/sampleMediaGenerator';
 import { findActiveSubtitle, parseSubtitles } from './utils/srtParser';
 
@@ -234,24 +233,19 @@ function OperatorConsoleApp() {
       }
       setHydrated(true);
 
-      // Upgrade built-in video items to real encoded WebM loops asynchronously
-      const [sanctuaryWebm, sunriseWebm] = await Promise.all([
-        generateWorshipWebmUrl(BUILTIN_SANCTUARY_IMG, 'Sanctuary Light Beams', 3.5),
-        generateWorshipWebmUrl(BUILTIN_SUNRISE_IMG, 'Dawn Over Still Water', 3.5),
-      ]);
-      if (!cancelled) {
+      // Warm up lightweight built-in WAV blob URLs after initial UI paint
+      window.setTimeout(() => {
+        if (cancelled) return;
         setMediaItems((prev) =>
           prev.map((item) => {
-            if (item.id === 'builtin-sanctuary-loop' && sanctuaryWebm) {
-              return { ...item, url: sanctuaryWebm, durationSec: 3.5 };
-            }
-            if (item.id === 'builtin-easter-sunrise' && sunriseWebm) {
-              return { ...item, url: sunriseWebm, durationSec: 3.5 };
+            if (item.sourceType === 'builtin' && item.url?.startsWith('builtin://')) {
+              const resolved = resolveMediaPlayableUrl(item);
+              return resolved ? { ...item, url: resolved } : item;
             }
             return item;
           })
         );
-      }
+      }, 150);
     })();
 
     return () => {
@@ -259,19 +253,22 @@ function OperatorConsoleApp() {
     };
   }, []);
 
-  // Persist changes cleanly
+  // Persist changes cleanly (debounced so sliders/playback never stall IndexedDB)
   useEffect(() => {
     if (!hydrated) return;
-    const customMediaMeta = mediaItems.filter((i) => i.sourceType !== 'builtin');
-    void savePersistedState({
-      settings,
-      playlists,
-      folders,
-      customMediaMeta,
-      activePlaylistId,
-      lastMediaId: currentMediaId,
-      lastQueueIds: manualQueueIds,
-    });
+    const timer = window.setTimeout(() => {
+      const customMediaMeta = mediaItems.filter((i) => i.sourceType !== 'builtin');
+      void savePersistedState({
+        settings,
+        playlists,
+        folders,
+        customMediaMeta,
+        activePlaylistId,
+        lastMediaId: currentMediaId,
+        lastQueueIds: manualQueueIds,
+      });
+    }, 450);
+    return () => window.clearTimeout(timer);
   }, [
     activePlaylistId,
     currentMediaId,
@@ -425,16 +422,22 @@ function OperatorConsoleApp() {
     };
   }, []);
 
-  // Broadcast state updates to Monitor 2
+  const lastSnapshotWriteRef = useRef<number>(0);
+
+  // Broadcast state updates to Monitor 2 (throttle synchronous localStorage writes)
   useEffect(() => {
-    try {
-      localStorage.setItem('gendev_projector_snapshot', JSON.stringify(projectorState));
-    } catch {
-      // ignore quota
-    }
     broadcastRef.current?.postMessage({ type: 'SYNC_STATE', payload: projectorState });
     if (isTauriRuntime() && projectorWindowOpen) {
       void tauriEmit('gendev-projector-sync', projectorState);
+    }
+    const now = performance.now();
+    if (projectorWindowOpen && now - lastSnapshotWriteRef.current > 1000) {
+      lastSnapshotWriteRef.current = now;
+      try {
+        localStorage.setItem('gendev_projector_snapshot', JSON.stringify(projectorState));
+      } catch {
+        // ignore quota
+      }
     }
   }, [projectorState, projectorWindowOpen]);
 
@@ -479,12 +482,13 @@ function OperatorConsoleApp() {
       return;
     }
     const bgmEl = bgmAudioRef.current;
-    if (!bgmEl || !currentBgmItem?.url) return;
+    const bgmUrl = resolveMediaPlayableUrl(currentBgmItem);
+    if (!bgmEl || !bgmUrl) return;
 
     bgmPausedByVideoRef.current = false;
-    if (bgmEl.getAttribute('data-src') !== currentBgmItem.url) {
-      bgmEl.setAttribute('data-src', currentBgmItem.url);
-      bgmEl.src = currentBgmItem.url;
+    if (bgmEl.getAttribute('data-src') !== bgmUrl) {
+      bgmEl.setAttribute('data-src', bgmUrl);
+      bgmEl.src = bgmUrl;
     }
     audioEngine.attachElement(bgmEl, 0);
     void bgmEl
@@ -504,7 +508,8 @@ function OperatorConsoleApp() {
   // Core Play Media Handler (supports true A/B Crossfade and safe replay after fade-out)
   const playMediaItem = useCallback(
     (item: MediaItem, playlistIndex?: number) => {
-      if (item.missing || !item.url) return;
+      const playableUrl = resolveMediaPlayableUrl(item);
+      if (item.missing || !playableUrl) return;
 
       setPlaybackError('');
       audioEngine.ensureContext();
@@ -564,7 +569,7 @@ function OperatorConsoleApp() {
 
       // Load media URL into target deck
       const isPlayableStream =
-        !item.url.endsWith('.jpg') && !item.url.endsWith('.png');
+        !playableUrl.endsWith('.jpg') && !playableUrl.endsWith('.png');
 
       if (!isPlayableStream) {
         if (oldEl && !shouldCrossfade) oldEl.pause();
@@ -572,9 +577,9 @@ function OperatorConsoleApp() {
         return;
       }
 
-      if (targetEl.getAttribute('data-src') !== item.url) {
-        targetEl.setAttribute('data-src', item.url);
-        targetEl.src = item.url;
+      if (targetEl.getAttribute('data-src') !== playableUrl) {
+        targetEl.setAttribute('data-src', playableUrl);
+        targetEl.src = playableUrl;
       }
       targetEl.currentTime = 0;
       targetEl.playbackRate = playbackRate;
@@ -647,10 +652,11 @@ function OperatorConsoleApp() {
     const el = getDeckEl();
     if (!el) return;
 
+    const playableUrl = resolveMediaPlayableUrl(currentMedia);
     const isPlayableStream =
-      Boolean(currentMedia.url) &&
-      !currentMedia.url?.endsWith('.jpg') &&
-      !currentMedia.url?.endsWith('.png');
+      Boolean(playableUrl) &&
+      !playableUrl?.endsWith('.jpg') &&
+      !playableUrl?.endsWith('.png');
 
     if (!isPlayableStream) {
       setIsPlaying((p) => !p);
@@ -662,9 +668,9 @@ function OperatorConsoleApp() {
       setIsPlaying(false);
     } else {
       if (currentMedia.kind === 'video') duckBgmForVideo();
-      if (el.getAttribute('data-src') !== currentMedia.url && currentMedia.url) {
-        el.setAttribute('data-src', currentMedia.url);
-        el.src = currentMedia.url;
+      if (el.getAttribute('data-src') !== playableUrl && playableUrl) {
+        el.setAttribute('data-src', playableUrl);
+        el.src = playableUrl;
       }
 
       const elDuration = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
@@ -837,11 +843,12 @@ function OperatorConsoleApp() {
 
     if (currentMedia.kind === 'video') duckBgmForVideo();
 
+    const playableUrl = resolveMediaPlayableUrl(currentMedia);
     audioEngine.attachElement(el, startVol01);
-    if (el.paused && currentMedia.url && !currentMedia.url.endsWith('.jpg')) {
-      if (el.getAttribute('data-src') !== currentMedia.url) {
-        el.setAttribute('data-src', currentMedia.url);
-        el.src = currentMedia.url;
+    if (el.paused && playableUrl && !playableUrl.endsWith('.jpg') && !playableUrl.endsWith('.png')) {
+      if (el.getAttribute('data-src') !== playableUrl) {
+        el.setAttribute('data-src', playableUrl);
+        el.src = playableUrl;
       }
       void el.play().then(() => setIsPlaying(true)).catch(() => {});
     }
@@ -1062,7 +1069,8 @@ function OperatorConsoleApp() {
   // Background Music Controls
   const handleToggleBgm = useCallback(() => {
     const bgmEl = bgmAudioRef.current;
-    if (!bgmEl || !currentBgmItem?.url) return;
+    const bgmUrl = resolveMediaPlayableUrl(currentBgmItem);
+    if (!bgmEl || !bgmUrl) return;
     audioEngine.ensureContext();
 
     if (bgmPlaying) {
@@ -1076,9 +1084,9 @@ function OperatorConsoleApp() {
       });
     } else {
       bgmPausedByVideoRef.current = false;
-      if (bgmEl.getAttribute('data-src') !== currentBgmItem.url) {
-        bgmEl.setAttribute('data-src', currentBgmItem.url);
-        bgmEl.src = currentBgmItem.url;
+      if (bgmEl.getAttribute('data-src') !== bgmUrl) {
+        bgmEl.setAttribute('data-src', bgmUrl);
+        bgmEl.src = bgmUrl;
       }
       audioEngine.attachElement(bgmEl, 0);
       void bgmEl
@@ -1096,10 +1104,11 @@ function OperatorConsoleApp() {
     const nextIdx = (bgmIndex + 1) % bgmPlaylist.itemIds.length;
     setBgmIndex(nextIdx);
     const nextItem = mediaMap.get(bgmPlaylist.itemIds[nextIdx]);
+    const nextUrl = resolveMediaPlayableUrl(nextItem);
     const bgmEl = bgmAudioRef.current;
-    if (bgmEl && nextItem?.url && bgmPlaying) {
-      bgmEl.setAttribute('data-src', nextItem.url);
-      bgmEl.src = nextItem.url;
+    if (bgmEl && nextUrl && bgmPlaying) {
+      bgmEl.setAttribute('data-src', nextUrl);
+      bgmEl.src = nextUrl;
       void bgmEl.play().catch(() => {});
     }
   }, [bgmIndex, bgmPlaying, bgmPlaylist, mediaMap]);
@@ -1307,7 +1316,7 @@ function OperatorConsoleApp() {
 
           for (const df of fileInfos) {
             const existing = existingMap.get(makeTauriMediaId(df.absolutePath));
-            newItems.push(await buildMediaItemFromTauriDiskFile(df, folderId, folderName, existing));
+            newItems.push(await buildMediaItemFromTauriDiskFile(df, folderId, folderName, existing, true));
           }
 
           // 3. Any remaining path that wasn't a media file might be a folder
@@ -1319,7 +1328,7 @@ function OperatorConsoleApp() {
               const dirId = `tauri_${makeTauriMediaId(candidate)}`;
               for (const df of scanned) {
                 const existing = existingMap.get(makeTauriMediaId(df.absolutePath));
-                newItems.push(await buildMediaItemFromTauriDiskFile(df, dirId, dirName, existing));
+                newItems.push(await buildMediaItemFromTauriDiskFile(df, dirId, dirName, existing, true));
               }
               newFolders.push({
                 id: dirId,
@@ -1371,6 +1380,22 @@ function OperatorConsoleApp() {
                   ? nextListSnapshot.filter((it) => it.folderId === f.id).length
                   : nextListSnapshot.filter((it) => it.folderId === f.id).length,
             }));
+          });
+
+          void probeMediaItemsInBackground(newItems, (updates) => {
+            setMediaItems((prev) =>
+              prev.map((it) => {
+                const meta = updates.get(it.id);
+                return meta
+                  ? {
+                      ...it,
+                      durationSec: meta.durationSec || it.durationSec,
+                      resolution: meta.resolution || it.resolution,
+                      thumbnailUrl: meta.thumbnailUrl || it.thumbnailUrl,
+                    }
+                  : it;
+              })
+            );
           });
         }
 
@@ -1454,7 +1479,7 @@ function OperatorConsoleApp() {
         const scanned: MediaItem[] = [];
         for (const df of diskFiles) {
           const existing = existingMap.get(makeTauriMediaId(df.absolutePath));
-          scanned.push(await buildMediaItemFromTauriDiskFile(df, folderId, dirName, existing));
+          scanned.push(await buildMediaItemFromTauriDiskFile(df, folderId, dirName, existing, true));
         }
 
         const newFolder: LibraryFolder = {
@@ -1480,6 +1505,22 @@ function OperatorConsoleApp() {
           return Array.from(map.values());
         });
         setScanStatus(`Added "${dirName}" (${scanned.length} media files).`);
+
+        void probeMediaItemsInBackground(scanned, (updates) => {
+          setMediaItems((prev) =>
+            prev.map((it) => {
+              const meta = updates.get(it.id);
+              return meta
+                ? {
+                    ...it,
+                    durationSec: meta.durationSec || it.durationSec,
+                    resolution: meta.resolution || it.resolution,
+                    thumbnailUrl: meta.thumbnailUrl || it.thumbnailUrl,
+                  }
+                : it;
+            })
+          );
+        });
       } catch (err) {
         setPlaybackError(`Folder scan error: ${String(err)}`);
       } finally {
@@ -1566,7 +1607,7 @@ function OperatorConsoleApp() {
             for (const df of diskFiles) {
               const existing = existingMap.get(makeTauriMediaId(df.absolutePath));
               itemsInDir.push(
-                await buildMediaItemFromTauriDiskFile(df, folder.id, folder.name, existing)
+                await buildMediaItemFromTauriDiskFile(df, folder.id, folder.name, existing, true)
               );
             }
             rescannedByFolder.set(folder.id, itemsInDir);
@@ -1624,6 +1665,22 @@ function OperatorConsoleApp() {
           ? `Scan complete: ${finalMissingCount} file(s) missing or offline.`
           : `Library refreshed (${finalItems.length} unique media files).`
       );
+
+      void probeMediaItemsInBackground(finalItems, (updates) => {
+        setMediaItems((prev) =>
+          prev.map((it) => {
+            const meta = updates.get(it.id);
+            return meta
+              ? {
+                  ...it,
+                  durationSec: meta.durationSec || it.durationSec,
+                  resolution: meta.resolution || it.resolution,
+                  thumbnailUrl: meta.thumbnailUrl || it.thumbnailUrl,
+                }
+              : it;
+          })
+        );
+      });
     } finally {
       isScanningRef.current = false;
       setIsScanning(false);
@@ -1640,7 +1697,10 @@ function OperatorConsoleApp() {
       settings.autoScanOnStartup &&
       folders.some((f) => f.sourceType === 'tauri-path' && f.autoScan)
     ) {
-      void handleRefreshLibrary();
+      const timer = window.setTimeout(() => {
+        void handleRefreshLibrary();
+      }, 650);
+      return () => window.clearTimeout(timer);
     }
   }, [folders, handleRefreshLibrary, hydrated, settings.autoScanOnStartup]);
 
@@ -1724,7 +1784,7 @@ function OperatorConsoleApp() {
         ref={deckARef}
         className="hidden"
         playsInline
-        preload="auto"
+        preload="metadata"
         onTimeUpdate={() => handleDeckTimeUpdate('A')}
         onEnded={() => handleDeckEnded('A')}
         onError={() => {
@@ -1740,7 +1800,7 @@ function OperatorConsoleApp() {
         ref={deckBRef}
         className="hidden"
         playsInline
-        preload="auto"
+        preload="metadata"
         onTimeUpdate={() => handleDeckTimeUpdate('B')}
         onEnded={() => handleDeckEnded('B')}
         onError={() => {
@@ -1755,7 +1815,7 @@ function OperatorConsoleApp() {
       <audio
         ref={bgmAudioRef}
         className="hidden"
-        preload="auto"
+        preload="metadata"
         onEnded={handleNextBgm}
       />
 
